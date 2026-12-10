@@ -1,0 +1,43 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# The Contributor License Agreement check: everyone whose commits are in a
+# pull request has signed https://github.com/gitopsmanager/cla/blob/main/CLA.md
+# before it can merge. The check itself is gitopsmanager/cla's shared workflow
+# (how it works, and how signing works, are in that repo's README); these
+# lines only start it. Signatures are recorded in this repo, on the
+# cla-signatures branch.
+#
+# This file starts it on a comment on a pull request: the signing sentence, or
+# "recheck", checks that pull request at once. cla-sweep.yml starts it once an
+# hour for everything else. It does not start on the pull request itself:
+# GitHub blocks pull_request_target in public repos.
+#
+# Keep this file free of a schedule: GitHub disables a scheduled workflow in a
+# quiet repo, and signing by comment must not stop with it.
+#
+# It runs from this repo's main, never from the pull request's copy, and does
+# not check out or run the contributor's code. It does nothing in a fork (the
+# owner test below).
+#
+# Repository or organisation variable CLA_ALLOWLIST: accounts that never need
+# to sign (the organisation's own), comma-separated. Bots are always exempt.
+# The merge rule on main requires the status check
+# "cla - comment recheck to trigger".
+name: cla
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  cla:
+    if: ${{ github.repository_owner == 'gitopsmanager' && github.event.issue.pull_request }}
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    uses: gitopsmanager/cla/.github/workflows/cla.yml@main
+    with:
+      allowlist: ${{ vars.CLA_ALLOWLIST }}

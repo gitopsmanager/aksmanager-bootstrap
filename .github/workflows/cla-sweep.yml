@@ -1,0 +1,32 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# The hourly sweep of the Contributor License Agreement check (cla.yml has the
+# rest). It checks every open pull request that has no "cla" status yet: a new
+# one nobody has commented on, or one with new commits. It also locks the
+# conversation of pull requests closed in the last 7 days that were merged or
+# hold a signature. "Run workflow" does the same at once.
+#
+# GitHub disables a scheduled workflow in a public repo after 60 days without
+# activity, and does not switch it back on by itself: Actions tab, "cla sweep",
+# "Enable workflow". Signing by comment (cla.yml) is not affected.
+#
+# It does nothing in a fork (the owner test below).
+name: cla sweep
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sweep:
+    if: ${{ github.repository_owner == 'gitopsmanager' }}
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    uses: gitopsmanager/cla/.github/workflows/cla.yml@main
+    with:
+      allowlist: ${{ vars.CLA_ALLOWLIST }}
