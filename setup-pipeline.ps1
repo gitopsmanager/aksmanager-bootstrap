@@ -89,6 +89,13 @@
                                    # AKS subscription -- review before enabling)
       $env:RUNNERS_ENVIRONMENT_ID = "..."  # with RUNNERS
       $env:CLUSTER_MONITOR = "1"   # step 9a: the M2M client secret in the vault
+      $env:ENVIRONMENTS = "1"      # step 12d: the environment workflows (network and DNS
+                                   # from nothing): two identities, each with its own custom
+                                   # role on each AKS subscription (AKS_SUBSCRIPTIONS), its
+                                   # own state container and its own GitHub environment
+                                   # (needs the GitHub CLI, gh, signed in as a repo admin).
+                                   # Also lets setup run with no zone in hosted-zones.json
+                                   # yet -- review before enabling
 #>
 
 param(
@@ -268,6 +275,7 @@ $zoneGrantsEnabled     = $env:ZONE_GRANTS     -in @("1", "true")
 $createClusterEnabled  = $env:CREATE_CLUSTER  -in @("1", "true")
 $runnersEnabled        = $env:RUNNERS         -in @("1", "true")
 $clusterMonitorEnabled = $env:CLUSTER_MONITOR -in @("1", "true")
+$environmentsEnabled   = $env:ENVIRONMENTS    -in @("1", "true")
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -455,7 +463,13 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
         exit 1
     }
 }
-if (-not (Test-Path "hosted-zones.json")) {
+# Opt-in: ENVIRONMENTS=1. Step 12d makes two GitHub environments with the
+# GitHub CLI; said now, not after everything else has run.
+if ($environmentsEnabled -and -not (Get-Command gh -ErrorAction SilentlyContinue)) {
+    Write-Error "ENVIRONMENTS=1 needs the GitHub CLI (gh) on PATH, signed in (gh auth login) as an admin of this repo: step 12d creates the workflows' GitHub environments with it."
+    exit 1
+}
+if (-not (Test-Path "hosted-zones.json") -and -not $environmentsEnabled) {
     Write-Error "hosted-zones.json not found in $RepoRoot. Copy example-hosted-zones.json, fill it in and commit it."
     exit 1
 }
@@ -498,7 +512,7 @@ function Read-HostedZones([string] $Path) {
     elseif ($staging -isnot [bool]) { $problems += "acme-staging must be true or false, not '$staging'" }
 
     $zones = @($doc.'hosted-zones' | Where-Object { $_ })
-    if ($zones.Count -eq 0) { $problems += "no 'hosted-zones' entries" }
+    if ($zones.Count -eq 0 -and -not $environmentsEnabled) { $problems += "no 'hosted-zones' entries" }
     $resolved = [ordered]@{}
     $seenSecret = @{}
     for ($i = 0; $i -lt $zones.Count; $i++) {
@@ -546,7 +560,14 @@ function Read-HostedZones([string] $Path) {
         hosted_zones     = [pscustomobject]$resolved
     }
 }
+if ($environmentsEnabled -and -not (Test-Path "hosted-zones.json")) {
+    # Opt-in: ENVIRONMENTS=1. No zone list yet: environment-dns.yml makes the
+    # first zone, and needs this setup to have run first.
+    Write-Host "hosted-zones.json not found: no zones yet (ENVIRONMENTS=1). environment-dns.yml needs the file, with your acme-email, before it makes one."
+    $zonesDoc = [pscustomobject]@{ acme_email = ""; acme_use_staging = $false; hosted_zones = [pscustomobject]@{} }
+} else {
 $zonesDoc = Read-HostedZones "hosted-zones.json"
+}
 
 # ── 2. Resource providers ────────────────────────────────────────────────────
 Write-Host ""
@@ -706,6 +727,15 @@ $zoneSubs = @($zonesDoc.hosted_zones.PSObject.Properties.Value | ForEach-Object 
               Where-Object { $_ } | Sort-Object -Unique)
 $zoneScopes = @($zoneSubs | ForEach-Object { "/subscriptions/$_" })
 $firstScope = if ($zoneScopes.Count -gt 0) { $zoneScopes[0] } else { "/subscriptions/$SubscriptionId" }
+# Opt-in: ENVIRONMENTS=1. A zone environment-dns.yml makes later is in an AKS
+# subscription, so those count as zone subscriptions from the start: the role
+# below is assignable there (and can be created with no zone listed yet), and
+# with ZONE_GRANTS=1 step 12's conditional grant covers them, so a zone made
+# later in any of them needs no setup run. $firstScope is left as it was.
+if ($environmentsEnabled) {
+    $zoneSubs = @(@($zoneSubs) + @($AksSubs) | Sort-Object -Unique)
+    $zoneScopes = @($zoneSubs | ForEach-Object { "/subscriptions/$_" })
+}
 
 function Get-RoleDefinition([string] $Name, [string] $Scope) {
     $r = Invoke-Az role definition list --name $Name --scope $Scope
@@ -824,7 +854,7 @@ foreach ($p in $zonesDoc.hosted_zones.PSObject.Properties) {
     Write-Host "  ok $($z.dns_zone_prefix) -> $secret"
 }
 foreach ($b in $blocked) { Write-Warning "SKIPPED $b" }
-if ($kept.Count -eq 0) {
+if ($kept.Count -eq 0 -and -not ($environmentsEnabled -and @($zonesDoc.hosted_zones.PSObject.Properties).Count -eq 0)) {
     Write-Error "Every zone was skipped by the vault guard -- nothing to issue."
     exit 1
 }
@@ -1091,6 +1121,14 @@ if (-not $starterDef) {
 }
 Grant-Role $gi.Data.principalId "ServicePrincipal" $JobStarterRole $JobId "$GithubIdentity on $JobName"
 Grant-Role $gi.Data.principalId "ServicePrincipal" "Log Analytics Reader" $WorkspaceId "$GithubIdentity on $LogWorkspace"
+
+# Steps 12b and 12c use $RbacAdminRole and $normalise, which the ZONE_GRANTS
+# block below defines: without ZONE_GRANTS they were undefined there. The same
+# two values, set here only when that block will not run.
+if (-not $zoneGrantsEnabled) {
+    $RbacAdminRole = "Role Based Access Control Administrator"
+    $normalise = { param($s) ([string]$s -replace '\s', '').ToLowerInvariant() }
+}
 
 # Opt-in: ZONE_GRANTS=1.
 if ($zoneGrantsEnabled) {
@@ -1630,6 +1668,277 @@ Write-Host "  $(if ($runnersExisted) { '~ updated' } else { '+ created' }) job $
 Grant-Role $gi.Data.principalId "ServicePrincipal" $JobStarterRole $rj.Data.id "$GithubIdentity on $RunnersJobName"
 }
 
+# ── 12d. The environment workflows: network and DNS from nothing ─────────────
+# Opt-in: ENVIRONMENTS=1.
+if ($environmentsEnabled) {
+# environment-network.yml and environment-dns.yml make, per environment
+# (environments/<env>.json), what a cluster create needs to exist first: the
+# VNet with its node subnet and a NAT gateway; the public and private DNS
+# zones (terraform/environment/). They run on GitHub's runners -- GitOps
+# Manager's own may live inside the network being made.
+#
+# Kept apart: each workflow has an identity of its own, which nothing else
+# signs in as, and which holds
+#   - one custom role, with only the actions its Terraform unit and its az
+#     steps use, on each AKS subscription (the resource groups are made by the
+#     run, so there is nothing narrower to assign it on beforehand). No role
+#     assignments, no deleting resource groups, no compute, vault or storage;
+#   - its own state container, and no other (never the certificate state's,
+#     the clusters', or the other workflow's).
+# The network run cannot touch a DNS zone, and the DNS run cannot touch a
+# network beyond linking its private zone to one.
+#
+# What may sign in as each: a GitHub environment of the same name as the
+# workflow. The federated credential's subject is the environment, not a
+# branch, and a sign-in through an environment is not tied to a branch -- so
+# the two environments are made here and restricted to the main branch (a
+# custom deployment branch policy with the one entry, main). The workflows
+# check the branch again themselves. Changing an environment's settings takes
+# repo admin rights, which is why this step uses your own gh login and not the
+# bootstrap App.
+#
+# $GithubIdentity (the Let's Encrypt workflow's) gets nothing here.
+# An environment in another subscription: add it to AKS_SUBSCRIPTIONS and run
+# this script again.
+$envScopes = @($AksSubs | ForEach-Object { "/subscriptions/$_" })
+$envUnits = [ordered]@{
+    network = @{
+        IdentityName      = "id-aksmanager-env-network"
+        GithubEnvironment = "environment-network"
+        Container         = "tfstate-environment-network"
+        Role              = "AKSManagerEnvironmentNetworkOperator"
+        Description       = "GitOps Manager: an environment's network -- a virtual network with its subnets, a NAT gateway and its public IP address -- and creating resource groups. Nothing else; no role assignments."
+        Actions           = @(
+            "Microsoft.Resources/subscriptions/resourceGroups/read",
+            "Microsoft.Resources/subscriptions/resourceGroups/write",
+            "Microsoft.Network/virtualNetworks/read",
+            "Microsoft.Network/virtualNetworks/write",
+            "Microsoft.Network/virtualNetworks/delete",
+            "Microsoft.Network/virtualNetworks/subnets/read",
+            "Microsoft.Network/virtualNetworks/subnets/write",
+            "Microsoft.Network/virtualNetworks/subnets/delete",
+            "Microsoft.Network/virtualNetworks/subnets/join/action",
+            "Microsoft.Network/natGateways/read",
+            "Microsoft.Network/natGateways/write",
+            "Microsoft.Network/natGateways/delete",
+            "Microsoft.Network/natGateways/join/action",
+            "Microsoft.Network/publicIPAddresses/read",
+            "Microsoft.Network/publicIPAddresses/write",
+            "Microsoft.Network/publicIPAddresses/delete",
+            "Microsoft.Network/publicIPAddresses/join/action",
+            "Microsoft.Network/locations/operations/read",
+            "Microsoft.Network/locations/operationResults/read")
+    }
+    dns = @{
+        IdentityName      = "id-aksmanager-env-dns"
+        GithubEnvironment = "environment-dns"
+        Container         = "tfstate-environment-dns"
+        Role              = "AKSManagerEnvironmentDnsOperator"
+        Description       = "GitOps Manager: an environment's DNS zones -- a public zone, a private zone and its virtual network link -- reading their record sets, and creating resource groups. Nothing else; no records written, no role assignments."
+        Actions           = @(
+            "Microsoft.Resources/subscriptions/resourceGroups/read",
+            "Microsoft.Resources/subscriptions/resourceGroups/write",
+            "Microsoft.Network/dnsZones/read",
+            "Microsoft.Network/dnsZones/write",
+            "Microsoft.Network/dnsZones/delete",
+            "Microsoft.Network/dnsZones/all/read",
+            "Microsoft.Network/dnsZones/recordsets/read",
+            "Microsoft.Network/dnsZones/NS/read",
+            "Microsoft.Network/dnsZones/SOA/read",
+            "Microsoft.Network/privateDnsZones/read",
+            "Microsoft.Network/privateDnsZones/write",
+            "Microsoft.Network/privateDnsZones/delete",
+            "Microsoft.Network/privateDnsZones/ALL/read",
+            "Microsoft.Network/privateDnsZones/recordsets/read",
+            "Microsoft.Network/privateDnsZones/SOA/read",
+            "Microsoft.Network/privateDnsZones/virtualNetworkLinks/read",
+            "Microsoft.Network/privateDnsZones/virtualNetworkLinks/write",
+            "Microsoft.Network/privateDnsZones/virtualNetworkLinks/delete",
+            "Microsoft.Network/privateDnsOperationResults/read",
+            "Microsoft.Network/privateDnsOperationStatuses/read",
+            "Microsoft.Network/virtualNetworks/join/action")
+    }
+}
+
+# gh with JSON output parsed, in the shape of Invoke-Az. Never throws.
+function Invoke-Gh {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]] $GhArgs)
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & gh @GhArgs 2>$errFile
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $err = (Get-Content $errFile -Raw -ErrorAction SilentlyContinue)
+    Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+    $data = $null
+    if ($rc -eq 0 -and $out) {
+        try { $data = ($out -join "`n") | ConvertFrom-Json } catch { $data = $out }
+    }
+    return @{ Ok = ($rc -eq 0); Data = $data; Err = ("$err").Trim() }
+}
+
+# A custom role, as $NodePoolRole in step 12b: created when missing; an
+# existing definition is never changed, only made assignable in a subscription
+# it is missing from.
+function Set-EnvironmentRole([string] $Name, [string] $Description, [string[]] $Actions) {
+    $def = Get-RoleDefinition $Name $envScopes[0]
+    $roleTmp = Join-Path ([IO.Path]::GetTempPath()) "aksmanager-environment-role-$([guid]::NewGuid().ToString('N')).json"
+    try {
+        if (-not $def) {
+            ([ordered]@{
+                Name             = $Name
+                IsCustom         = $true
+                Description      = $Description
+                Actions          = $Actions
+                NotActions       = @()
+                DataActions      = @()
+                NotDataActions   = @()
+                AssignableScopes = $envScopes
+            } | ConvertTo-Json -Depth 4) | Set-Content $roleTmp -Encoding utf8
+            Assert-Az "Creating role $Name" (Invoke-Az role definition create --role-definition "@$roleTmp") | Out-Null
+            Write-Host "  + role $Name created, assignable in $($envScopes -join ', ')"
+            for ($i = 1; $i -le 12 -and -not $def; $i++) {
+                Start-Sleep -Seconds 10
+                $def = Get-RoleDefinition $Name $envScopes[0]
+            }
+            if (-not $def) { Write-Error "Role $Name was created but is not visible yet. Run this script again in a few minutes."; exit 1 }
+        } else {
+            $have = @($def.assignableScopes)
+            $add = @($envScopes | Where-Object { $have -notcontains $_ })
+            if ($add.Count -eq 0) {
+                Write-Host "  = role $Name exists"
+            } else {
+                $perm = @($def.permissions)[0]
+                ([ordered]@{
+                    Id               = $def.name
+                    Name             = $def.roleName
+                    IsCustom         = $true
+                    Description      = $def.description
+                    Actions          = @($perm.actions)
+                    NotActions       = @($perm.notActions)
+                    DataActions      = @($perm.dataActions)
+                    NotDataActions   = @($perm.notDataActions)
+                    AssignableScopes = @($have + $add)
+                } | ConvertTo-Json -Depth 4) | Set-Content $roleTmp -Encoding utf8
+                Assert-Az "Adding $($add -join ', ') to where $Name can be assigned" `
+                    (Invoke-Az role definition update --role-definition "@$roleTmp") | Out-Null
+                Write-Host "  ~ $Name now assignable in $($add -join ', ') as well (permissions unchanged)"
+            }
+        }
+    } finally {
+        Remove-Item $roleTmp -ErrorAction SilentlyContinue
+    }
+}
+
+# The runs register nothing themselves (resource_provider_registrations =
+# "none"): Microsoft.Network in each AKS subscription, as step 2 does for the
+# shared services one.
+Write-Host ""
+Write-Host "Environment workflows"
+foreach ($s in $AksSubs) {
+    $state = Invoke-Az provider show --namespace Microsoft.Network --subscription $s --query registrationState
+    if ($state.Ok -and $state.Data -eq "Registered") { Write-Host "  = Microsoft.Network in $s"; continue }
+    Assert-Az "Registering Microsoft.Network in $s" (Invoke-Az provider register --namespace Microsoft.Network --subscription $s --wait) | Out-Null
+    Write-Host "  + Microsoft.Network registered in $s"
+}
+
+foreach ($unit in @($envUnits.Keys)) {
+    $u = $envUnits[$unit]
+    Write-Host ""
+    Write-Host "Environment workflow ($unit): $($u.IdentityName), $($u.Role), $($u.Container), GitHub environment $($u.GithubEnvironment)"
+
+    # Its identity.
+    $envId = Invoke-Az identity show --name $u.IdentityName --resource-group $SharedRg
+    if (-not $envId.Ok) {
+        if (-not (Test-NotFound $envId.Err)) { Write-Error "Could not read identity $($u.IdentityName)`n$($envId.Err)"; exit 1 }
+        $envId = Invoke-Az identity create --name $u.IdentityName --resource-group $SharedRg --location $Location --tags @TagArgs
+        Assert-Az "Creating identity $($u.IdentityName)" $envId | Out-Null
+        Write-Host "  + created"
+    } else {
+        Write-Host "  = exists"
+    }
+    $u.Identity = $envId.Data
+
+    # Trusted for its GitHub environment only: one federated credential.
+    $envSubject = "repo:${subRepo}:environment:$($u.GithubEnvironment)"
+    $envFicName = "github-$($u.GithubEnvironment)"
+    $envFic = Invoke-Az identity federated-credential show --identity-name $u.IdentityName --resource-group $SharedRg --name $envFicName
+    if ($envFic.Ok -and $envFic.Data.subject -eq $envSubject) {
+        Write-Host "  = federated credential for $envSubject"
+    } else {
+        if (-not $envFic.Ok -and -not (Test-NotFound $envFic.Err)) { Write-Error "Could not read federated credential $envFicName`n$($envFic.Err)"; exit 1 }
+        $verb = if ($envFic.Ok) { "update" } else { "create" }
+        Assert-Az "Setting federated credential $envFicName" `
+            (Invoke-Az identity federated-credential $verb --identity-name $u.IdentityName --resource-group $SharedRg --name $envFicName `
+                --issuer "https://token.actions.githubusercontent.com" --subject $envSubject --audiences "api://AzureADTokenExchange") | Out-Null
+        Write-Host "  + federated credential for $envSubject"
+    }
+
+    # The GitHub environment, restricted to main. An environment that already
+    # has the custom branch policy on is not written again (a PUT would reset
+    # reviewers or a wait timer somebody added).
+    $envApi = "repos/$GithubOrg/$GithubRepoName/environments/$($u.GithubEnvironment)"
+    $ghEnv = Invoke-Gh api $envApi
+    if (-not $ghEnv.Ok -and $ghEnv.Err -notmatch 'HTTP 404') {
+        Write-Error "Could not read the GitHub environment $($u.GithubEnvironment) of $GithubOrg/$GithubRepoName (gh auth login, as a repo admin).`n$($ghEnv.Err)"
+        exit 1
+    }
+    $branchPolicy = if ($ghEnv.Ok) { $ghEnv.Data.deployment_branch_policy } else { $null }
+    if ($branchPolicy -and $branchPolicy.custom_branch_policies -eq $true -and $branchPolicy.protected_branches -eq $false) {
+        Write-Host "  = GitHub environment $($u.GithubEnvironment) (selected branches only)"
+    } else {
+        $ghTmp = Join-Path ([IO.Path]::GetTempPath()) "aksmanager-github-environment-$([guid]::NewGuid().ToString('N')).json"
+        try {
+            (@{ deployment_branch_policy = @{ protected_branches = $false; custom_branch_policies = $true } } |
+                ConvertTo-Json -Depth 4) | Set-Content $ghTmp -Encoding utf8
+            Assert-Az "$(if ($ghEnv.Ok) { 'Restricting' } else { 'Creating' }) the GitHub environment $($u.GithubEnvironment) (needs repo admin rights)" `
+                (Invoke-Gh api --method PUT $envApi --input $ghTmp) | Out-Null
+        } finally {
+            Remove-Item $ghTmp -ErrorAction SilentlyContinue
+        }
+        Write-Host "  + GitHub environment $($u.GithubEnvironment) $(if ($ghEnv.Ok) { 'restricted to selected branches' } else { 'created (selected branches only)' })"
+    }
+    # Exactly one branch may deploy to it: main. Any other entry is removed --
+    # it would let that branch sign in as this identity.
+    $policies = Assert-Az "Reading the branch policies of $($u.GithubEnvironment)" (Invoke-Gh api "$envApi/deployment-branch-policies")
+    $entries = @($policies.branch_policies | Where-Object { $_ })
+    foreach ($other in @($entries | Where-Object { $_.name -cne "main" })) {
+        Assert-Az "Removing the branch policy '$($other.name)' from $($u.GithubEnvironment)" `
+            (Invoke-Gh api --method DELETE "$envApi/deployment-branch-policies/$($other.id)") | Out-Null
+        Write-Host "  - branch policy '$($other.name)' removed from $($u.GithubEnvironment)"
+    }
+    if (@($entries | Where-Object { $_.name -ceq "main" }).Count -gt 0) {
+        Write-Host "  = $($u.GithubEnvironment) deploys from main only"
+    } else {
+        Assert-Az "Restricting $($u.GithubEnvironment) to main" `
+            (Invoke-Gh api --method POST "$envApi/deployment-branch-policies" -f name=main -f type=branch) | Out-Null
+        Write-Host "  + $($u.GithubEnvironment) deploys from main only"
+    }
+
+    # Its own state container, in the same account (Entra ID access only).
+    $envExists = Invoke-AzRetryAuth storage container exists --name $u.Container --account-name $StateAccount --auth-mode login
+    if (-not ($envExists.Ok -and $envExists.Data.exists)) {
+        Assert-Az "Creating container $($u.Container)" (Invoke-AzRetryAuth storage container create --name $u.Container `
+            --account-name $StateAccount --auth-mode login) | Out-Null
+        Write-Host "  + container $($u.Container) created"
+    } else {
+        Write-Host "  = container $($u.Container) exists"
+    }
+    Grant-Role $u.Identity.principalId "ServicePrincipal" "Storage Blob Data Contributor" `
+        "$StateAccountId/blobServices/default/containers/$($u.Container)" "$($u.IdentityName) on $($u.Container)"
+
+    # Its role, on each AKS subscription.
+    Set-EnvironmentRole $u.Role $u.Description $u.Actions
+    foreach ($scope in $envScopes) {
+        Grant-Role $u.Identity.principalId "ServicePrincipal" $u.Role $scope "$($u.IdentityName) on $scope"
+    }
+}
+}
+
 # ── 13. pinned.auto.tfvars.json in the private repo ──────────────────────────
 # Settings -> Terraform -> Reload reads it, and the workflow takes the job,
 # the identity and the workspace from it -- no repository variables to set.
@@ -1678,6 +1987,15 @@ if ($runnersEnabled) {
     $pinned.runners_identity_client_id = $identities[$RunnersIdentity].clientId
     $pinned.runners_environment_id     = $RunnersEnvironmentId
 }
+if ($environmentsEnabled) {
+    # environment-network.yml and environment-dns.yml (step 12d).
+    $pinned.environment_network_identity_client_id = $envUnits.network.Identity.clientId
+    $pinned.environment_network_state_container    = $envUnits.network.Container
+    $pinned.environment_network_role               = $envUnits.network.Role
+    $pinned.environment_dns_identity_client_id     = $envUnits.dns.Identity.clientId
+    $pinned.environment_dns_state_container        = $envUnits.dns.Container
+    $pinned.environment_dns_role                   = $envUnits.dns.Role
+}
 $pinnedJson = $pinned | ConvertTo-Json
 $headers = @{ Authorization = "Bearer $installToken"; Accept = "application/vnd.github+json" }
 $fileUri = "https://api.github.com/repos/$GithubOrg/$GithubRepoName/contents/pinned.auto.tfvars.json"
@@ -1724,4 +2042,7 @@ Write-Host "  az keyvault secret show --vault-name $KeyVaultName -n <prefix>-dns
 Write-Host "================================================================"
 if ($runnersEnabled) {
     Write-Host "  Runners:    $RunnersJobName (Actions -> 'Install GitOps Manager runners'), as $RunnersIdentity"
+}
+if ($environmentsEnabled) {
+    Write-Host "  Environments: environment-network.yml as $($envUnits.network.IdentityName), environment-dns.yml as $($envUnits.dns.IdentityName) (their roles in $($AksSubs -join ', '))"
 }

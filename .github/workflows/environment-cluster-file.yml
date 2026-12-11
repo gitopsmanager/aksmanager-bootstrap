@@ -1,0 +1,183 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# Write clusters/<cluster>.json for a cluster in an environment, from
+# environments/<environment>.json, what environment-network.yml recorded
+# (environments/<environment>.outputs.json: the node subnet) and a few
+# inputs, and commit it as the GitHub App. The file is what the existing
+# bootstrap-create-cluster.yml reads: nothing about the create changes.
+#
+# What it fills in: the environment's subscription and location, the zone
+# (<environment>.azure.<domain>) and its prefix, and the node subnet. The
+# network settings are those of clusters/example-az-dev-aks1.json (Azure CNI
+# overlay with Cilium), with the pod and service ranges from the inputs.
+# When environment-network.yml made the NAT gateway, network.outbound_type is
+# userAssignedNATGateway, so the cluster's outbound traffic uses it; otherwise
+# no outbound type is written (AKS's default, a load balancer).
+# Everything else optional in the cluster schema (zones, tier, Entra, upgrade
+# channels, maintenance windows, registry, namespaces) is left out, so the
+# create's defaults apply.
+#
+# The file is checked with the create's own validation
+# (scripts/create_cluster.py) before it is written, so a file this makes
+# passes the create's "Validate the cluster file" as far as it can be checked
+# without Azure.
+#
+# AFTER THIS THE FILE IS YOURS TO EDIT. A cluster file that exists is never
+# replaced unless overwrite is set. Safe to re-run otherwise: it refuses and
+# changes nothing.
+#
+# Touches nothing in Azure and signs in to nothing: it only reads and writes
+# files in this repo. Runs on a GitHub-hosted runner.
+#
+# Repository variables:
+#   GOM_APP_CLIENT_ID   the GitHub App that commits the file (secret
+#                       GOM_APP_PRIVATE_KEY); required, as for the create
+name: environment-cluster-file
+
+run-name: "Environment ${{ inputs.environment }}: cluster file ${{ inputs.cluster }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment name: environments/<environment>.json"
+        required: true
+        type: string
+      cluster:
+        description: "Cluster name: writes clusters/<cluster>.json"
+        required: true
+        type: string
+      kubernetes_version:
+        description: "Major.minor (the newest patch AKS offers) or an exact patch, e.g. 1.33"
+        required: true
+        type: string
+      resource_group:
+        description: "The cluster's resource group (the create makes it if missing)"
+        required: true
+        type: string
+      system_vm_size:
+        description: "System pool VM size (also the bootstrap pool's)"
+        required: true
+        type: string
+        default: Standard_D4s_v5
+      system_count:
+        description: "System pool nodes (at least 1)"
+        required: true
+        type: number
+        default: 3
+      general_vm_size:
+        description: "General pool VM size"
+        required: true
+        type: string
+        default: Standard_D8s_v5
+      general_count:
+        description: "General pool nodes"
+        required: true
+        type: number
+        default: 3
+      disk_size:
+        description: "OS disk of both pools, GB (at least 30)"
+        required: true
+        type: number
+        default: 128
+      service_cidr:
+        description: "Service range; must not overlap the environment's network"
+        required: true
+        type: string
+        default: 10.0.0.0/16
+      pod_cidr:
+        description: "Pod range (overlay); must not overlap the network or the service range"
+        required: true
+        type: string
+        default: 192.168.0.0/16
+      overwrite:
+        description: "Replace clusters/<cluster>.json if it exists (it may have been edited)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: environment-cluster-file-${{ inputs.cluster }}
+  cancel-in-progress: false
+
+jobs:
+  cluster-file:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      # The file is committed as the GitHub App: fail now, not after.
+      - name: Check the GitHub App
+        env:
+          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+        run: |
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+
+      - name: Write the cluster file
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          CLUSTER: ${{ inputs.cluster }}
+          KUBERNETES_VERSION: ${{ inputs.kubernetes_version }}
+          RESOURCE_GROUP: ${{ inputs.resource_group }}
+          SYSTEM_VM_SIZE: ${{ inputs.system_vm_size }}
+          SYSTEM_COUNT: ${{ inputs.system_count }}
+          GENERAL_VM_SIZE: ${{ inputs.general_vm_size }}
+          GENERAL_COUNT: ${{ inputs.general_count }}
+          DISK_SIZE: ${{ inputs.disk_size }}
+          SERVICE_CIDR: ${{ inputs.service_cidr }}
+          POD_CIDR: ${{ inputs.pod_cidr }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          set -euo pipefail
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "::error::Not an environment name: $ENVIRONMENT"; exit 1; }
+          case "$ENVIRONMENT" in example-*) echo "::error::example-* files are examples and never run"; exit 1 ;; esac
+          # The create's own check of a cluster name.
+          [[ "$CLUSTER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || { echo "::error::Not a cluster name: $CLUSTER"; exit 1; }
+          for n in SYSTEM_COUNT GENERAL_COUNT DISK_SIZE; do
+            [[ "${!n}" =~ ^[0-9]+$ ]] || { echo "::error::$n must be a whole number, got ${!n}"; exit 1; }
+          done
+          args=()
+          [ "$OVERWRITE" != true ] || args+=(--overwrite)
+          python3 scripts/environment.py cluster-file --environment "$ENVIRONMENT" --cluster "$CLUSTER" \
+            --kubernetes-version "$KUBERNETES_VERSION" --resource-group "$RESOURCE_GROUP" \
+            --system-vm-size "$SYSTEM_VM_SIZE" --system-count "$SYSTEM_COUNT" \
+            --general-vm-size "$GENERAL_VM_SIZE" --general-count "$GENERAL_COUNT" \
+            --disk-size "$DISK_SIZE" --service-cidr "$SERVICE_CIDR" --pod-cidr "$POD_CIDR" "${args[@]}"
+          {
+            echo "Wrote clusters/$CLUSTER.json for environment $ENVIRONMENT:"
+            echo '```json'
+            cat "clusters/$CLUSTER.json"
+            echo '```'
+            echo "It is yours to edit from here (zones, tier, Entra, upgrade channels, maintenance windows: clusters/cluster.schema.json)."
+            echo "Next: bootstrap-create-cluster.yml with cluster $CLUSTER (dry_run first)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Token for this repo
+        id: record_app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # As the create commits a cluster's record: through a pull request
+      # squash-merged with retries (gitopsmanager/Auto-Commit-Squash-Merge), as
+      # the GitHub App.
+      - name: Commit the cluster file
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: clusters
+          cluster: ${{ inputs.cluster }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Cluster file ${{ inputs.cluster }} for environment ${{ inputs.environment }} (run ${{ github.run_id }})"

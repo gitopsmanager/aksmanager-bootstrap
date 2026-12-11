@@ -212,6 +212,8 @@ resource "azurerm_kubernetes_cluster" "this" {
     pod_cidr            = local.pod_cidr
     service_cidr        = var.cluster.network.service_cidr
     dns_service_ip      = var.cluster.network.dns_service_ip
+    # null unless the cluster file gives network.outbound_type: nothing set.
+    outbound_type = var.cluster.network.outbound_type
   }
 
   # --enable-aad (managed Entra ID) with the admin groups, and

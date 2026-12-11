@@ -1,0 +1,20 @@
+{
+  "name": "dev",
+  "domain": "acme.com",
+  "subscription_id": "00000000-0000-0000-0000-000000000000",
+  "location": "westeurope",
+  "network": {
+    "create": true,
+    "resource_group": "rg-acme-dev-network",
+    "cidr": "10.20.0.0/16",
+    "subnet_cidr": "10.20.0.0/20"
+  },
+  "nat": {
+    "create": true
+  },
+  "dns": {
+    "resource_group": "rg-dns-dev",
+    "public_zone": { "create": true },
+    "private_zone": { "create": true }
+  }
+}

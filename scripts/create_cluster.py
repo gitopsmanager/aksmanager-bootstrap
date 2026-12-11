@@ -48,7 +48,10 @@ SPEC_KEYS = {"name", "subscription_id", "resource_group", "location", "zone_pref
              "container_registry", "node_pools", "global_namespaces"}
 OPTIONAL_KEYS = {"zones", "maintenance", "container_registry", "global_namespaces", "entra", "upgrade", "tier"}
 NETWORK_KEYS = {"subnet_id", "plugin", "plugin_mode", "policy", "dataplane", "pod_cidr", "service_cidr",
-                "dns_service_ip", "traefik_ip"}
+                "dns_service_ip", "traefik_ip", "outbound_type"}
+# network.outbound_type, optional: AKS's outboundType, passed through as written.
+# Left out, the create sets none, as before (AKS's default, loadBalancer).
+OUTBOUND_TYPES = ("loadBalancer", "userAssignedNATGateway", "managedNATGateway", "userDefinedRouting")
 POOL_KEYS = {"vm_size", "count", "disk_size", "disk_type"}
 WINDOW_KEYS = {"day_of_week", "interval_weeks", "duration", "utc_offset", "start_time", "start_date"}
 AUTO_CHANNELS = ("none", "patch", "stable", "rapid", "node-image")
@@ -230,6 +233,9 @@ def validate(spec):
                 errors.append("network.pod_cidr: a CIDR, e.g. 192.168.0.0/16")
             elif svc is not None and pods.overlaps(svc):
                 errors.append("network.pod_cidr must not overlap network.service_cidr")
+        if "outbound_type" in net and net["outbound_type"] not in OUTBOUND_TYPES:
+            errors.append(f"network.outbound_type: one of {', '.join(OUTBOUND_TYPES)}, or leave it out "
+                          "(userAssignedNATGateway needs a NAT gateway already on the subnet)")
         if net.get("traefik_ip"):
             try:
                 ipaddress.ip_address(str(net["traefik_ip"]))

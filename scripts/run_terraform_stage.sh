@@ -13,6 +13,8 @@
 # STAGE_DIR and STATE_KEY, when set, run another module and state instead
 # (the ASO identity: terraform/cluster-identities, identities/<cluster>/aso.tfstate,
 # the state bootstrap-cluster-identities.yml uses).
+# PLAN_DESTROY=1 plans a destroy (terraform plan -destroy), which apply mode
+# then applies: the environment workflows' teardown. Unset, nothing changes.
 #   run_terraform_stage.sh --stop     after a cancel: let Terraform stop gracefully
 #
 # Terraform: this calls `terraform` (terraform/README.md).
@@ -171,7 +173,9 @@ terraform -chdir="$dir" init -input=false -reconfigure \
 echo "::endgroup::"
 
 # -detailed-exitcode: 0 no changes, 2 changes, 1 error.
-tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode -out=tfplan
+plan_destroy=()
+[ "${PLAN_DESTROY:-}" != 1 ] || plan_destroy=(-destroy)
+tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode -out=tfplan ${plan_destroy[@]+"${plan_destroy[@]}"}
 case "$rc" in
   0) echo "$stage: no changes" ;;
   2) echo "$stage: changes planned" ;;

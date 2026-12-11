@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gitopsmanager/aksmanager-bootstrap/environments/environment.schema.json",
+  "title": "AKS environment definition",
+  "description": "environments/<name>.json, read by environment-network.yml, environment-dns.yml and environment-cluster-file.yml: the network, NAT gateway and DNS zones a set of AKS clusters share. Each piece has a create switch; off, the file names the existing thing instead, or none. Files named example-*.json are examples and never run. scripts/environment.py enforces the same rules and the ones between the pieces (a NAT gateway and a private zone need a network, made here or named); it has no jsonschema dependency. environments/<name>.outputs.json is written by the workflows, not by you.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "domain", "subscription_id", "location", "network", "nat", "dns"],
+  "$defs": {
+    "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+    "resource_group": { "type": "string", "pattern": "^[A-Za-z0-9_.()-]{0,89}[A-Za-z0-9_()-]$" },
+    "zone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "description": "true: the zone <name>.azure.<domain> is made here. false: bring your own, or none.", "type": "boolean" },
+        "id": { "description": "With create false, optionally the existing zone's resource ID; its name must be <name>.azure.<domain>. Not with create true.", "type": "string" }
+      }
+    }
+  },
+  "properties": {
+    "name": {
+      "description": "The environment, e.g. dev. Must match the file name. Also the DNS zone prefix and the certificate secret's prefix (<name>-dns-zone-certs): lower-case letters, digits and '-'.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "domain": {
+      "description": "Your domain, e.g. acme.com. The zones are <name>.azure.<domain>, public and private with the same name.",
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}$"
+    },
+    "subscription_id": { "description": "The subscription this environment's network, zones and clusters are in. Another environment file may name another subscription.", "$ref": "#/$defs/guid" },
+    "location": { "description": "Azure region, e.g. westeurope.", "type": "string", "pattern": "^[a-z0-9]+$" },
+    "network": {
+      "description": "create true: resource_group, cidr and subnet_cidr. create false: vnet_id and subnet_id of the existing network, or neither for none.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" },
+        "resource_group": { "description": "create true: where the VNet and the NAT gateway go. Made by the workflow if missing, never deleted by it.", "$ref": "#/$defs/resource_group" },
+        "cidr": { "description": "create true: the VNet's IPv4 address space, e.g. 10.20.0.0/16.", "type": "string" },
+        "subnet_cidr": { "description": "create true: the node subnet (snet-aks), inside cidr. It must hold its own address with the last octet 100, which the cluster create gives Traefik: a /25 or larger starting on a .0.", "type": "string" },
+        "vnet_id": { "description": "create false: the existing VNet's resource ID.", "type": "string" },
+        "subnet_id": { "description": "create false: the existing node subnet's resource ID, in vnet_id.", "type": "string" }
+      }
+    },
+    "nat": {
+      "description": "One NAT gateway for the network's node subnet. Needs a network, made here or named (a named one must be in subscription_id).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
+    "dns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_zone", "private_zone"],
+      "properties": {
+        "resource_group": { "description": "Needed when a zone is created: where the zones go. Made by the workflow if missing, never deleted by it.", "$ref": "#/$defs/resource_group" },
+        "public_zone": { "description": "Its name servers must be added at your registrar or parent zone by hand.", "$ref": "#/$defs/zone" },
+        "private_zone": { "description": "Created here it is linked to the network, so create true needs a network, made here or named.", "$ref": "#/$defs/zone" }
+      }
+    }
+  }
+}

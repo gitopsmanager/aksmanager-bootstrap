@@ -43,7 +43,7 @@ def main():
         # Ignored here only after the start, so Terraform doesn't inherit it.
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
-        write(os.path.join(run, "terraform.pid"), str(terraform.pid))
+        write(os.path.join(run, "terraform.pid"), str(tf.pid))
         rc = tf.wait()
     # Killed by a signal: the shell's convention, 128 + the signal.
     write(os.path.join(run, "rc"), str(rc if rc >= 0 else 128 - rc))

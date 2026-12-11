@@ -26,6 +26,9 @@ variable "cluster" {
       service_cidr   = string
       dns_service_ip = string
       traefik_ip     = string # "" = the subnet's address with the last octet 100, as the agent
+      # Optional. Left out (null), no outbound type is set, as before:
+      # AKS's default, loadBalancer.
+      outbound_type = optional(string) # loadBalancer | userAssignedNATGateway | managedNATGateway | userDefinedRouting
     })
     entra = object({
       enabled                = bool

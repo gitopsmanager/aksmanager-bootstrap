@@ -66,7 +66,8 @@
         "pod_cidr": { "description": "Overlay only; must not overlap service_cidr, the VNet or anything routed to it.", "type": "string", "default": "" },
         "service_cidr": { "type": "string" },
         "dns_service_ip": { "description": "Inside service_cidr, not its first address.", "type": "string" },
-        "traefik_ip": { "description": "Traefik's private IP; empty for the subnet's address with the last octet 100, as the agent.", "type": "string", "default": "" }
+        "traefik_ip": { "description": "Traefik's private IP; empty for the subnet's address with the last octet 100, as the agent.", "type": "string", "default": "" },
+        "outbound_type": { "description": "Optional: AKS's outbound type, passed through. Left out, none is set (AKS's default, loadBalancer). userAssignedNATGateway needs a NAT gateway already associated with the subnet; it is fixed when the cluster is created.", "enum": ["loadBalancer", "userAssignedNATGateway", "managedNATGateway", "userDefinedRouting"] }
       }
     },
     "entra": {

@@ -1,0 +1,320 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# One environment's network, from nothing, with Terraform
+# (terraform/environment/network): the VNet with the node subnet, and one NAT
+# gateway for it. What bootstrap-create-cluster.yml needs to exist before it
+# can make a cluster: until now the network had to be there already.
+#
+#   validate environments/<environment>.json (every rule, before anything is made)
+#   -> the resource group, made if missing (as the cluster create makes its own)
+#   -> terraform/environment/network, in a state of its own
+#   -> record it (environments/<environment>.outputs.json), committed as the
+#      GitHub App
+#
+# Then environment-dns.yml (the zones; the private one is linked to this
+# network), then environment-cluster-file.yml (clusters/<cluster>.json).
+#
+# Opt-in: nothing here works until setup-pipeline.ps1 has run with
+# ENVIRONMENTS=1, which makes this workflow's identity, its role, its state
+# container and its GitHub environment. Each piece has its own switch in the environment
+# file (network.create, nat.create); off, nothing is made for it and the
+# record carries the existing network the file names, or none.
+#
+# action apply: safe to re-run; a unit that is up to date plans no changes.
+# It never deletes: a plan that would delete or replace anything (a changed
+# address range, a piece switched off) is refused (scripts/plan_guard.py)
+# unless force is set.
+# action destroy: this unit's teardown, after environment-dns.yml's. confirm
+# must be the environment's name. Refused while a clusters/*.json still has
+# its subnet in this network, or the private zone is still linked to it,
+# unless force is set. The resource group is left: it was never Terraform's.
+# dry_run: the plan (of the apply or of the destroy) and nothing else.
+#
+# Runs on a GitHub-hosted runner, never on GitOps Manager's own (gom-azure-*):
+# those may live inside the network this makes.
+#
+# Signs in through workload identity federation as id-aksmanager-env-network,
+# an identity of this workflow's own (setup-pipeline.ps1 step 12d). It may
+# change virtual networks, NAT gateways and public IP addresses, and nothing
+# else: not a DNS zone (environment-dns.yml has another identity for those),
+# and no state but this unit's. What may sign in as it is the GitHub
+# environment "environment-network", which this job declares: setup restricts
+# that environment to the main branch, and the first step checks the branch
+# again.
+#
+# Setup's pinned.auto.tfvars.json gives the tenant, the state storage and the
+# identity: no repository variables for those.
+#
+# Repository variables:
+#   GOM_APP_CLIENT_ID   the GitHub App that commits the record (secret
+#                       GOM_APP_PRIVATE_KEY); required, as for the create
+name: environment-network
+
+run-name: "Environment ${{ inputs.environment }}: network ${{ inputs.action }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment name: environments/<environment>.json"
+        required: true
+        type: string
+      action:
+        description: "apply: make or update. destroy: tear this unit down (DNS first)"
+        required: true
+        type: choice
+        default: apply
+        options:
+          - apply
+          - destroy
+      dry_run:
+        description: "Plan only; change nothing"
+        type: boolean
+        default: false
+      confirm:
+        description: "destroy only: type the environment's name again"
+        type: string
+        default: ""
+      force:
+        description: "Go ahead although something still depends on it (destroy), or although the plan deletes or replaces (apply)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write    # workload identity federation
+
+# One run per environment at a time, across the environment workflows.
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  TFVARS: build/environment/network.auto.tfvars.json
+  ARM_USE_CLI: "true"
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # What the sign-in is tied to: the identity's federated credential names
+    # this GitHub environment, and setup restricts it to the main branch.
+    environment: environment-network
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      - name: Check the inputs
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          # A sign-in through a GitHub environment is not tied to a branch by
+          # itself: the environment's branch policy is, and so is this.
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this from the main branch, not $GITHUB_REF: only main may sign in as this workflow's identity."; exit 1; }
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "::error::Not an environment name: $ENVIRONMENT"; exit 1; }
+          case "$ENVIRONMENT" in example-*) echo "::error::example-* files are examples and never run"; exit 1 ;; esac
+          case "$ACTION" in apply|destroy) ;; *) echo "::error::action must be apply or destroy"; exit 1 ;; esac
+          [ -f "environments/$ENVIRONMENT.json" ] || { echo "::error::environments/$ENVIRONMENT.json not found (copy environments/example-dev.json)"; exit 1; }
+          if [ "$ACTION" = destroy ] && [ "$CONFIRM" != "$ENVIRONMENT" ]; then
+            echo "::error::destroy needs confirm to be the environment's name ($ENVIRONMENT)"; exit 1
+          fi
+
+      # The record at the end is committed as the GitHub App: fail now, not after
+      # the run has done its work.
+      - name: Check the GitHub App
+        if: ${{ !inputs.dry_run }}
+        env:
+          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+        run: |
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+
+      # Setup's outputs: the same file lets-encrypt.yml and the create read.
+      - name: Read setup's outputs
+        id: setup
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          try:
+              p = json.load(open("pinned.auto.tfvars.json"))
+          except FileNotFoundError:
+              sys.exit("::error::pinned.auto.tfvars.json not found -- run setup-pipeline.ps1 first; it writes this file.")
+          need = {
+              "client_id":       "environment_network_identity_client_id",
+              "tenant_id":       "tenant_id",
+              "shared_sub":      "shared_services_subscription_id",
+              "state_account":   "state_storage_account",
+              "state_container": "environment_network_state_container",
+          }
+          missing = [k for k in need.values() if not p.get(k)]
+          if missing:
+              sys.exit("::error::pinned.auto.tfvars.json has no " + ", ".join(missing) +
+                       " -- re-run setup-pipeline.ps1 with ENVIRONMENTS=1 (opt-in; off, the environment workflows have no identity, no state container and no rights).")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for name, key in need.items():
+                  out.write(f"{name}={p[key]}\n")
+              out.write(f"tag_name={p.get('resource_tag_name') or ''}\n")
+              out.write(f"tag_value={p.get('resource_tag_value') or ''}\n")
+          # The unit's state (scripts/run_terraform_stage.sh) and Terraform's tenant.
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"STATE_ACCOUNT={p['state_storage_account']}\n")
+              env.write(f"STATE_CONTAINER={p['environment_network_state_container']}\n")
+              env.write(f"STATE_SUBSCRIPTION={p['shared_services_subscription_id']}\n")
+              env.write(f"ARM_TENANT_ID={p['tenant_id']}\n")
+          PY
+
+      # Everything the file can get wrong, and every dependency between its
+      # pieces, before anything is created.
+      - name: Validate the environment file
+        id: environment
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TENANT: ${{ steps.setup.outputs.tenant_id }}
+          TAG_NAME: ${{ steps.setup.outputs.tag_name }}
+          TAG_VALUE: ${{ steps.setup.outputs.tag_value }}
+        run: |
+          set -euo pipefail
+          python3 scripts/environment.py validate --environment "$ENVIRONMENT"
+          runtime=$(python3 -c 'import json, os; print(json.dumps({
+            "tenant_id": os.environ["TENANT"],
+            "cost_tag_name": os.environ.get("TAG_NAME", ""),
+            "cost_tag_value": os.environ.get("TAG_VALUE", ""),
+          }))')
+          python3 scripts/environment.py tfvars --environment "$ENVIRONMENT" --unit network \
+            --runtime "$runtime" --out "$TFVARS"
+
+      # Destroy in reverse: the DNS unit first, and never under a cluster.
+      - name: What still depends on the network
+        if: ${{ inputs.action == 'destroy' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=()
+          [ "$FORCE" != true ] || args+=(--force)
+          python3 scripts/environment.py check-destroy --environment "$ENVIRONMENT" --unit network "${args[@]}"
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ steps.setup.outputs.client_id }}
+          tenant-id: ${{ steps.setup.outputs.tenant_id }}
+          subscription-id: ${{ steps.setup.outputs.shared_sub }}
+
+      - name: Install Terraform
+        # Pinned: must match the other Terraform runs.
+        shell: bash
+        run: bash scripts/install_terraform.sh 1.17.1
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          terraform version
+          az version --query '"azure-cli"' -o tsv
+          python3 --version
+
+      # As the cluster create's: made if missing, tagged only when made here (a
+      # client's existing group keeps its tags). Never part of Terraform's
+      # state, so no run can ever delete it. A failed read is a failure, never
+      # "missing".
+      - name: The resource group
+        if: ${{ inputs.action == 'apply' && steps.environment.outputs.needs_network_resource_group == 'true' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          SUB: ${{ steps.environment.outputs.subscription_id }}
+          RG: ${{ steps.environment.outputs.network_resource_group }}
+          LOCATION: ${{ steps.environment.outputs.location }}
+          TAG_NAME: ${{ steps.setup.outputs.tag_name }}
+          TAG_VALUE: ${{ steps.setup.outputs.tag_value }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if out=$(az group show --subscription "$SUB" --name "$RG" -o none 2>&1); then
+            echo "Resource group $RG exists."
+            exit 0
+          fi
+          grep -q "ResourceGroupNotFound" <<<"$out" || { echo "::error::Cannot read resource group $RG: $out"; exit 1; }
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice::Resource group $RG does not exist; a real run makes it."
+            exit 0
+          fi
+          tags=(AKSManager=Managed deployed_by=GitOpsManager managed_by=Terraform "environment=$ENVIRONMENT")
+          [ -z "$TAG_NAME" ] || tags+=("$TAG_NAME=$TAG_VALUE")
+          az group create --subscription "$SUB" --name "$RG" --location "$LOCATION" --tags "${tags[@]}" -o none
+          echo "Made resource group $RG in $LOCATION." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # scripts/run_terraform_stage.sh as the create runs it, on this unit and
+      # its own state (STAGE_DIR, STATE_KEY). Destroy is the same plan-then-apply
+      # with a destroy plan (PLAN_DESTROY). NO_DESTROY: an apply never deletes.
+      - name: terraform/environment/network
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          MODE: ${{ inputs.dry_run && 'plan' || 'apply' }}
+          STAGE_DIR: terraform/environment/network
+          STATE_KEY: environments/${{ inputs.environment }}/network.tfstate
+          PLAN_DESTROY: ${{ inputs.action == 'destroy' && '1' || '' }}
+          NO_DESTROY: ${{ (inputs.action == 'apply' && !inputs.force) && '1' || '' }}
+        run: bash scripts/run_terraform_stage.sh environment-network "$ENVIRONMENT" "$MODE" "$TFVARS"
+
+      - name: Record the network
+        if: ${{ !inputs.dry_run }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = destroy ]; then
+            python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit network --destroyed
+            echo "Destroyed the network of $ENVIRONMENT. Its resource group is left: it was never Terraform's." >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit network \
+              --terraform-outputs build/create-cluster/environment-network.outputs.json
+            {
+              echo "Network of $ENVIRONMENT recorded in environments/$ENVIRONMENT.outputs.json:"
+              echo '```json'
+              python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get("network", {}), indent=2))' "environments/$ENVIRONMENT.outputs.json"
+              echo '```'
+              echo "Next: environment-dns.yml, then environment-cluster-file.yml."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Made here, not earlier: an App token lasts an hour.
+      - name: Token for this repo
+        id: record_app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # As the create commits a cluster's record: through a pull request
+      # squash-merged with retries (gitopsmanager/Auto-Commit-Squash-Merge), as
+      # the GitHub App.
+      - name: Commit the environment record
+        if: ${{ !inputs.dry_run }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: environments
+          cluster: ${{ inputs.environment }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Environment ${{ inputs.environment }}: network ${{ inputs.action }} (run ${{ github.run_id }})"
+
+      # After a cancel: Terraform runs apart from the stage step and has been
+      # asked to stop gracefully; this waits for it, and removes a lock this
+      # runner left only if Terraform died holding it
+      # (scripts/run_terraform_stage.sh).
+      - name: Stop Terraform gracefully
+        if: cancelled()
+        timeout-minutes: 45
+        run: bash scripts/run_terraform_stage.sh --stop
